@@ -52,7 +52,19 @@ DEFAULT_DEVICES = [
     "Trace 1610 + AI/AS 1610 (зав. № 725020727)",
     "СЕР-01 / ElvaX Pro (зав. № E112)",
 ]
+DEFAULT_USAGE_INDEX = {
+    "Agilent 6890N (зав. № US10544029)": "щоденно",
+    "Trace 1610 (зав. № 724020709)": "за наявністю об'єктів",
+    "GC-2010PlusAF (зав. № C11805570951US)": "щоденно",
+    "Trace 1310 / ISQ 7000 (зав. № 721000640)": "за потреби",
+    "Trace 1610 + AI/AS 1610 (зав. № 725020727)": "за потреби",
+    "СЕР-01 / ElvaX Pro (зав. № E112)": "не часто",
+}
 P_MAX = 25.0
+
+
+def fmt_ua_num(val: float, decimals: int = 2) -> str:
+    return f"{val:,.{decimals}f}".replace(",", " ").replace(".", ",")
 
 
 def _get_github_cfg():
@@ -83,7 +95,6 @@ def _gh_contents_url(cfg: dict) -> str:
 
 
 def _gh_get_file(cfg: dict):
-    """Возвращает (csv_text, sha) либо (None, None), если файла ещё нет."""
     resp = requests.get(
         _gh_contents_url(cfg),
         headers=_gh_headers(cfg["token"]),
@@ -102,7 +113,6 @@ def _gh_get_file(cfg: dict):
 
 
 def _gh_put_file(cfg: dict, csv_text: str, message: str, sha: str | None = None):
-    """Создаёт или обновляет файл в репозитории GitHub."""
     payload = {
         "message": message,
         "content": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
@@ -167,8 +177,6 @@ def init_data() -> pd.DataFrame:
 def save_data(df: pd.DataFrame, commit_msg: str):
     norm = _normalize_df(df)
     csv_text = norm.to_csv(index=False)
-
-    # Всегда обновляем локальную копию в контейнере для текущей сессии
     norm.to_csv(DATA_FILE, index=False)
 
     cfg = _get_github_cfg()
@@ -185,7 +193,6 @@ def save_data(df: pd.DataFrame, commit_msg: str):
 
 
 def calc_volume_liters(v_water_l: float, p_mpa: float) -> float:
-    """Расчёт объёма газа (л) при н.у. с учётом поправки сжимаемости гелия."""
     if p_mpa <= 0 or v_water_l <= 0:
         return 0.0
     return (v_water_l * p_mpa * 10.0) / (1.0 + 0.0047 * p_mpa)
@@ -379,20 +386,42 @@ def make_tm2_gauge(p_cur: float, title_text: str, height: int = 460) -> go.Figur
         margin=dict(l=2, r=2, t=42, b=2),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
-        xaxis=dict(
-            range=[-0.98, 0.98],
-            visible=False,
-            fixedrange=True,
-        ),
-        yaxis=dict(
-            range=[-0.98, 0.98],
-            visible=False,
-            fixedrange=True,
-            scaleanchor="x",
-            scaleratio=1,
-        ),
+        xaxis=dict(range=[-0.98, 0.98], visible=False, fixedrange=True),
+        yaxis=dict(range=[-0.98, 0.98], visible=False, fixedrange=True, scaleanchor="x", scaleratio=1),
     )
     return fig
+
+
+def build_report_text(
+    report_date_str: str,
+    total_m3: float,
+    rows_info: list[dict],
+    cyl_count: int,
+) -> str:
+    lines = [
+        "ДОПОВІДНА ЗАПИСКА / ЗАЯВА",
+        "",
+        f"Станом на {report_date_str} у відділі досліджень матеріалів, речовин і виробів "
+        f"Миколаївського НДЕКЦ, а саме у посудинах під тиском знаходиться "
+        f"{fmt_ua_num(total_m3, 2)} м³ газу гелію марки \"5,0\", об'ємна доля 99,999%.",
+        "",
+        "Кількість вмісту гелію для окремого приладу ЗВТ:",
+        "",
+    ]
+    for item in rows_info:
+        lines.append(
+            f"- {item['device']} | Залишок: {fmt_ua_num(item['rem_m3'], 2)} м³ | "
+            f"Індекс використання: {item['usage']} | "
+            f"Орієнтовний термін вистачання: {item['horizon']}"
+        )
+
+    lines.extend([
+        "",
+        f"У зв'язку із забезпеченням безперебійної роботи приладів та з метою забезпечення "
+        f"службової діяльності відділу, прошу Вас придбати {cyl_count} балони з інертним "
+        f"газом гелієм (40 л) стиснений, високої чистоти, марки \"5,0\", об'ємна доля 99,999%.",
+    ])
+    return "\n".join(lines)
 
 
 st.title("Мониторинг гелиевых баллонов — 6 приборов")
@@ -467,6 +496,65 @@ if not df_calc.empty:
     st.dataframe(summary_view, use_container_width=True, hide_index=True)
 else:
     st.info("Журнал пока пуст.")
+
+st.divider()
+
+st.subheader("Формулировка для доповідної записки")
+
+default_report_date = pd.Timestamp.today().date()
+if not df_raw.empty:
+    parsed_d = pd.to_datetime(df_raw["Дата"].iloc[-1], errors="coerce")
+    if pd.notna(parsed_d):
+        default_report_date = parsed_d.date()
+
+rep_col1, rep_col2 = st.columns(2)
+rep_date = rep_col1.date_input("Дата станом на:", value=default_report_date, key="rep_date")
+cyl_to_buy = rep_col2.number_input("Кількість балонів (40 л, 5,0) для закупівлі:", min_value=1, max_value=50, value=3, step=1)
+
+usage_options = ["щоденно", "за потреби", "за наявністю об'єктів", "не часто"]
+rows_for_report = []
+total_rem_m3 = 0.0
+
+for dev_name in grid_devices:
+    rem_m3 = float(latest_map[dev_name]["Остаток_м3"]) if dev_name in latest_map else 0.0
+    total_rem_m3 += rem_m3
+
+    def_u = DEFAULT_USAGE_INDEX.get(dev_name, "за потреби")
+    u_idx = usage_options.index(def_u) if def_u in usage_options else 1
+
+    c_u, c_h = st.columns([1.2, 1.0])
+    chosen_usage = c_u.selectbox(
+        f"Індекс використання — {dev_name}",
+        options=usage_options,
+        index=u_idx,
+        key=f"usage_{dev_name}",
+    )
+    chosen_horizon = c_h.text_input(
+        f"Орієнтовний термін вистачання — {dev_name}",
+        value="1 місяць",
+        key=f"horizon_{dev_name}",
+    )
+    rows_for_report.append({
+        "device": dev_name,
+        "rem_m3": rem_m3,
+        "usage": chosen_usage,
+        "horizon": chosen_horizon.strip() or "—",
+    })
+
+report_text = build_report_text(
+    report_date_str=rep_date.strftime("%d.%m.%Y"),
+    total_m3=total_rem_m3,
+    rows_info=rows_for_report,
+    cyl_count=int(cyl_to_buy),
+)
+
+st.code(report_text, language="text")
+st.download_button(
+    label="Скачати текст доповідної (.txt)",
+    data=report_text.encode("utf-8"),
+    file_name=f"dopovidna_helium_{rep_date.strftime('%Y-%m-%d')}.txt",
+    mime="text/plain; charset=utf-8",
+)
 
 st.divider()
 
