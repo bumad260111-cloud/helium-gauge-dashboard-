@@ -67,6 +67,37 @@ def fmt_ua_num(val: float, decimals: int = 2) -> str:
     return f"{val:,.{decimals}f}".replace(",", " ").replace(".", ",")
 
 
+def estimate_horizon_str(dev_df: pd.DataFrame, rem_l: float) -> str:
+    """Авторасчёт ориентировочного срока выдерживания (в месяцах) по темпу расхода."""
+    if dev_df.empty or rem_l <= 0:
+        return "1 місяць"
+
+    dated = dev_df.copy()
+    dated["_dt"] = pd.to_datetime(dated["Дата"], errors="coerce")
+    dated = dated.dropna(subset=["_dt"]).sort_values(["_dt", "№"])
+
+    if len(dated) < 2:
+        return "1 місяць"
+
+    days_span = (dated["_dt"].iloc[-1] - dated["_dt"].iloc[0]).total_seconds() / 86400.0
+    if days_span <= 0:
+        return "1 місяць"
+
+    total_cons_l = float(pd.to_numeric(dated["Расход_л"], errors="coerce").fillna(0.0).sum())
+    if total_cons_l <= 0:
+        return "1 місяць"
+
+    daily_rate_l = total_cons_l / days_span
+    monthly_rate_l = daily_rate_l * 30.4375
+    if monthly_rate_l <= 0:
+        return "1 місяць"
+
+    months = rem_l / monthly_rate_l
+    if months < 0.1:
+        return "< 0,1 місяця"
+    return f"{fmt_ua_num(months, 1)} міс."
+
+
 def _get_github_cfg():
     try:
         gh = st.secrets.get("github", None)
@@ -516,8 +547,17 @@ rows_for_report = []
 total_rem_m3 = 0.0
 
 for dev_name in grid_devices:
+    dev_sub = df_calc[df_calc["Прибор"] == dev_name] if not df_calc.empty else pd.DataFrame()
     rem_m3 = float(latest_map[dev_name]["Остаток_м3"]) if dev_name in latest_map else 0.0
+    rem_l = float(latest_map[dev_name]["Остаток_л"]) if dev_name in latest_map else 0.0
     total_rem_m3 += rem_m3
+
+    auto_horizon = estimate_horizon_str(dev_sub, rem_l)
+    horizon_key = f"horizon_{dev_name}"
+    auto_key = f"auto_horizon_{dev_name}"
+    if horizon_key not in st.session_state or st.session_state.get(auto_key) != auto_horizon:
+        st.session_state[horizon_key] = auto_horizon
+        st.session_state[auto_key] = auto_horizon
 
     def_u = DEFAULT_USAGE_INDEX.get(dev_name, "за потреби")
     u_idx = usage_options.index(def_u) if def_u in usage_options else 1
@@ -530,9 +570,8 @@ for dev_name in grid_devices:
         key=f"usage_{dev_name}",
     )
     chosen_horizon = c_h.text_input(
-        f"Орієнтовний термін вистачання — {dev_name}",
-        value="1 місяць",
-        key=f"horizon_{dev_name}",
+        f"Орієнтовний термін вистачання (авто) — {dev_name}",
+        key=horizon_key,
     )
     rows_for_report.append({
         "device": dev_name,
